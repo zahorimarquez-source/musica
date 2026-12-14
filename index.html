@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mi Música</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:720px;margin:0 auto;padding:16px;background:#111;color:#eee}
+button,input,a.btn{font:inherit;padding:8px 12px;border-radius:8px;border:1px solid #444;background:#222;color:#eee}
+button,a.btn{cursor:pointer;text-decoration:none}
+button:disabled{opacity:.5;cursor:default}
+form{display:flex;gap:8px;margin:12px 0}
+input{flex:1;min-width:0}
+ul{list-style:none;padding:0}
+li{display:flex;gap:10px;align-items:center;margin:8px 0}
+li img{width:80px;border-radius:6px}
+li span{flex:1}
+#panel{position:sticky;bottom:0;background:#181818;padding:12px;border-radius:10px}
+audio{width:100%;margin:8px 0}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>Mi Música</h1>
+<button id="login">Entrar con Google</button>
+
+<main id="app" hidden>
+  <form id="search"><input id="q" placeholder="Buscar canción" required><button>Buscar</button></form>
+  <button id="playlists">Mis playlists</button>
+  <h2 id="heading"></h2>
+  <ul id="list"></ul>
+</main>
+
+<div id="panel" hidden>
+  <div id="status" role="status"></div>
+  <audio id="player" controls hidden></audio>
+  <a id="download" class="btn" hidden>Descargar MP3</a>
+</div>
+
+<script>
+// ===== CONFIGURACIÓN =====
+const CLIENT_ID = '1072486763420-nejbhg1lemshshufhv58mhr3bqkgnk8e.apps.googleusercontent.com';
+const API_KEY = 'PEGA_AQUI_TU_CLAVE_DE_YOUTUBE';
+const WORKER_URL = 'https://musica-mp3.trabajoblkll.workers.dev/';
+// =========================
+
+const $ = id => document.getElementById(id);
+const YT = 'https://www.googleapis.com/youtube/v3/';
+let tokenClient, token = '', expires = 0, timer, busy = false, objectUrl = '';
+
+function say(text) { $('panel').hidden = false; $('status').textContent = text; }
+
+function startGoogle() {
+  tokenClient = google.accounts.oauth2.initTokenClient({
+    client_id: CLIENT_ID,
+    scope: 'https://www.googleapis.com/auth/youtube.readonly',
+    callback: r => {
+      if (r.error) return say('No se pudo entrar: ' + r.error);
+      token = r.access_token;
+      expires = Date.now() + r.expires_in * 1000;
+      $('login').hidden = true;
+      $('app').hidden = false;
+      say('Sesión iniciada.');
+      clearTimeout(timer);
+      // Renovar 5 minutos antes de que caduque
+      timer = setTimeout(() => tokenClient.requestAccessToken({ prompt: '' }), (r.expires_in - 300) * 1000);
+    },
+    error_callback: () => {
+      $('login').hidden = false;
+      say('La sesión necesita renovarse: pulsa "Entrar con Google".');
+    }
+  });
+}
+
+$('login').onclick = () => {
+  if (!tokenClient) return say('Google todavía está cargando, intenta de nuevo.');
+  tokenClient.requestAccessToken({ prompt: '' });
+};
+
+function needLogin() {
+  if (token && Date.now() < expires) return false;
+  $('login').hidden = false;
+  say('Tu sesión caducó: pulsa "Entrar con Google".');
+  return true;
+}
+
+async function youtube(path, params, mine) {
+  const url = new URL(YT + path);
+  url.search = new URLSearchParams(mine ? params : { ...params, key: API_KEY });
+  const r = await fetch(url, mine ? { headers: { Authorization: 'Bearer ' + token } } : {});
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error?.message || 'YouTube respondió ' + r.status);
+  return d;
+}
+
+const decode = s => new DOMParser().parseFromString(s, 'text/html').documentElement.textContent;
+
+function show(heading, items) {
+  $('heading').textContent = heading;
+  $('list').replaceChildren(...items.map(item => {
+    const li = document.createElement('li');
+    const img = document.createElement('img');
+    img.src = item.image || '';
+    img.alt = '';
+    const span = document.createElement('span');
+    span.textContent = item.title;
+    const button = document.createElement('button');
+    button.textContent = item.label;
+    button.onclick = item.action;
+    li.append(img, span, button);
+    return li;
+  }));
+  if (!items.length) $('heading').textContent = heading + ': sin resultados';
+}
+
+const video = (id, title, thumbs) =>
+  ({ title, image: thumbs?.default?.url, label: 'MP3', action: () => convert(id, title) });
+
+$('search').onsubmit = async e => {
+  e.preventDefault();
+  const q = $('q').value.trim().toLowerCase();
+  if (!q) return;
+  try {
+    // Las búsquedas repetidas salen de la memoria del navegador (ahorra cuota)
+    let items;
+    try { items = JSON.parse(localStorage.getItem('q:' + q)); } catch {}
+    if (!items) {
+      say('Buscando…');
+      items = (await youtube('search', { part: 'snippet', type: 'video', videoCategoryId: '10', maxResults: '10', q })).items;
+      try { localStorage.setItem('q:' + q, JSON.stringify(items)); } catch {}
+    }
+    show('Resultados', items.map(i => video(i.id.videoId, decode(i.snippet.title), i.snippet.thumbnails)));
+    say('Elige una canción.');
+  } catch (err) { say('Error al buscar: ' + err.message); }
+};
+
+$('playlists').onclick = async () => {
+  if (needLogin()) return;
+  try {
+    const d = await youtube('playlists', { part: 'snippet', mine: 'true', maxResults: '50' }, true);
+    show('Mis playlists', d.items.map(p => ({
+      title: p.snippet.title, image: p.snippet.thumbnails?.default?.url,
+      label: 'Abrir', action: () => openPlaylist(p.id, p.snippet.title)
+    })));
+  } catch (err) { say('Error con tus playlists: ' + err.message); }
+};
+
+async function openPlaylist(id, title) {
+  if (needLogin()) return;
+  try {
+    const d = await youtube('playlistItems', { part: 'snippet', playlistId: id, maxResults: '50' }, true);
+    show(title, d.items
+      .filter(i => i.snippet.thumbnails?.default)
+      .map(i => video(i.snippet.resourceId.videoId, i.snippet.title, i.snippet.thumbnails)));
+  } catch (err) { say('Error al abrir la playlist: ' + err.message); }
+}
+
+async function convert(id, title) {
+  if (busy) return say('Espera a que termine la canción anterior.');
+  if (needLogin()) return;
+  busy = true;
+  $('player').pause();
+  $('player').hidden = true;
+  $('download').hidden = true;
+  try {
+    const limit = Date.now() + 5 * 60 * 1000;
+    let wait = 5000, data;
+    for (;;) {
+      say('Convirtiendo… ' + title);
+      const r = await fetch(WORKER_URL + '?id=' + encodeURIComponent(id), { headers: { Authorization: 'Bearer ' + token } });
+      data = await r.json().catch(() => ({ status: 'fail', msg: 'Respuesta inválida del Worker' }));
+      if (data.status !== 'processing') break;
+      if (Date.now() + wait > limit) throw new Error('Tardó más de 5 minutos.');
+      await new Promise(ok => setTimeout(ok, wait));
+      wait = Math.min(wait * 1.5, 30000);
+    }
+    if (data.status !== 'ok') throw new Error(data.msg || 'No se pudo convertir.');
+    await deliver(data.link, data.title || title);
+  } catch (err) {
+    say('Error: ' + err.message);
+  } finally {
+    busy = false;
+  }
+}
+
+async function deliver(link, title) {
+  const a = $('download');
+  const name = title.replace(/[\\/:*?"<>|]+/g, ' ').trim() + '.mp3';
+  say('Descargando… ' + title);
+  URL.revokeObjectURL(objectUrl);
+  try {
+    const r = await fetch(link);
+    if (!r.ok) throw new Error();
+    objectUrl = URL.createObjectURL(await r.blob());
+    $('player').src = a.href = objectUrl;
+    a.download = name;
+    a.removeAttribute('target');
+    say('Listo: ' + title);
+  } catch {
+    // Si el servidor no deja copiar el archivo, se usa el enlace directo
+    $('player').src = a.href = link;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    say('Listo: ' + title + ' (descarga con el enlace directo; caduca pronto)');
+  }
+  $('player').hidden = false;
+  a.hidden = false;
+}
+</script>
+<script src="https://accounts.google.com/gsi/client" async onload="startGoogle()"></script>
+</body>
+</html>
